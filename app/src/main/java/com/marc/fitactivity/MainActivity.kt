@@ -1,62 +1,45 @@
 package com.marc.fitactivity
 
-import android.Manifest
-import android.content.ContentValues
-import android.content.pm.PackageManager
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.provider.MediaStore
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import com.google.android.material.floatingactionbutton.FloatingActionButton
-import java.net.URI
-import java.text.SimpleDateFormat
-import java.util.*
+import java.io.File
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
     private lateinit var biometricPrompt: BiometricPrompt
     private lateinit var promptInfo: BiometricPrompt.PromptInfo
     private lateinit var fabTakePhoto: FloatingActionButton
 
-    private var photoUri: Uri? = null
-
     private lateinit var rvPhotos: RecyclerView
     private val photosList = mutableListOf<Photo>()
     private lateinit var photoAdapter: PhotoAdapter
-
-    private val requestPermisionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) {
-        isGranted -> if (isGranted){
-            openCamera()
-        } else{
-            Toast.makeText(this, "Permiso de camara denegado", Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private val takePictureLauncher = registerForActivityResult(
-        ActivityResultContracts.TakePicture()
-    ) {
-        success -> if (success){
-            Toast.makeText(this, "Foto guardada", Toast.LENGTH_LONG).show()
-        } else {
-            Toast.makeText(this, "Error al hacer la foto", Toast.LENGTH_LONG).show()
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         fabTakePhoto = findViewById(R.id.fabTakePhoto)
+        rvPhotos = findViewById(R.id.rvPhotos)
+
+        photoAdapter = PhotoAdapter(photosList)
+        rvPhotos.adapter = photoAdapter
+        rvPhotos.layoutManager = LinearLayoutManager(this)
+
         fabTakePhoto.setOnClickListener { 
-            checkCameraPermission()
+            val intent = Intent(this, CameraActivity::class.java)
+            startActivity(intent)
         }
 
         rvPhotos = findViewById(R.id.rvPhotos)
@@ -66,78 +49,49 @@ class MainActivity : AppCompatActivity() {
         
         setUpBoimetricAuth()
         showBiometricPrompt()
+        scheduleDailyNotification()
+    }
+
+    override fun onResume() {
+        super.onResume()
         loadPhotos()
+    }
+
+    private fun scheduleDailyNotification() {
+        val workRequest = PeriodicWorkRequestBuilder<NotificationWorker>(
+            1, TimeUnit.DAYS
+        ).build()
+
+        WorkManager.getInstance(this)
+            .enqueueUniquePeriodicWork(
+                "daily_photo_reminder",
+                ExistingPeriodicWorkPolicy.KEEP,
+                workRequest
+            )
     }
 
     private fun loadPhotos() {
         photosList.clear()
 
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DATE_ADDED
-        )
-
-        val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
-        val selectionArgs = arrayOf("%Pictures/FitProgress%")
-
-        contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            selection,
-            selectionArgs,
-            "${MediaStore.Images.Media.DATE_ADDED} DESC"
-        )?.use {
-            cursor ->
-            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
-
-            while (cursor.moveToNext()){
-                val id =cursor.getLong(idColumn)
-                val dateAdded = cursor.getLong(dateColumn)
-                val uri = Uri.withAppendedPath(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    id.toString()
-                )
-                photosList.add(Photo(uri, dateAdded * 1000))
-            }
+        val photosDir = File(filesDir, "photos")
+        if (!photosDir.exists()){
+            photoAdapter.notifyDataSetChanged()
+            return
         }
-    }
 
-    private fun checkCameraPermission() {
-        when {
-            ContextCompat.checkSelfPermission(
-                this, Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED -> {
-                openCamera()
-            }
-            else -> {
-                requestPermisionLauncher.launch(Manifest.permission.CAMERA)
-            }
+        val photoFiles = photosDir.listFiles{
+            file -> file.extension == "jpg"
+        }?.sortedByDescending { it.lastModified()
+        }?: emptyList()
+
+        photoFiles.forEach {
+            file ->
+            val uri = Uri.fromFile(file)
+            photosList.add(Photo(uri, file.lastModified()))
         }
+
         photoAdapter.notifyDataSetChanged()
     }
-    private fun openCamera(){
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val fileName = "FitProgress_$timestamp.jpg"
-
-        val contentValues = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/FitProgress")
-        }
-
-        photoUri = contentResolver.insert(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            contentValues
-        )
-
-        photoUri?.let { uri ->
-            takePictureLauncher.launch(uri)
-        } ?: run {
-            Toast.makeText(this, "Error al crear URI para la foto", Toast.LENGTH_SHORT).show()
-        }
-    }
-
     private fun setUpBoimetricAuth() {
         val executor = ContextCompat.getMainExecutor(this)
         biometricPrompt = BiometricPrompt(this, executor,
